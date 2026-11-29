@@ -255,9 +255,11 @@ class LpiPreviewApp:
         self.var_idx_origin = tk.StringVar(value='')
         self.var_amp_db = _float_var(0.0)
         self.var_amp_label = tk.StringVar(value='0.0 dB')
+        self.var_amp_bypass = tk.BooleanVar(value=False)
         self.var_hf_cutoff = _float_var(HF_CUTOFF_HZ_DEFAULT)
         self.var_hf_label = tk.StringVar(value='15.0 kHz')
         self.var_hf_order = _int_var(HF_ORDER_DEFAULT)
+        self.var_hf_bypass = tk.BooleanVar(value=False)
 
     def _build_ui(self) -> None:
         self.root.title('Dynamic LPI Preview')
@@ -1264,6 +1266,7 @@ class LpiPreviewApp:
             self.stop_playback()
         self._amp_origin_s = float(self.cursor_s)
         self.var_amp_db.set(0.0)
+        self.var_amp_bypass.set(False)
         self._sync_amp_label()
 
         dialog = tk.Toplevel(self.root)
@@ -1295,7 +1298,8 @@ class LpiPreviewApp:
         ttk.Label(body, textvariable=self.var_amp_label, foreground=ACCENT).pack(anchor='center')
         buttons = ttk.Frame(body)
         buttons.pack(fill='x', pady=(14, 0))
-        ttk.Button(buttons, text='Preview', command=self.preview_amplitude).pack(side='left')
+        ttk.Checkbutton(buttons, text='Bypass', variable=self.var_amp_bypass).pack(side='left')
+        ttk.Button(buttons, text='Preview', command=self.preview_amplitude).pack(side='left', padx=(8, 0))
         ttk.Button(buttons, text='Stop', command=self.stop_preview).pack(side='left', padx=(8, 0))
         ttk.Button(buttons, text='Apply', command=self.apply_amplitude).pack(side='left', padx=(8, 0))
         ttk.Button(buttons, text='Cancel', command=self.cancel_amplitude).pack(side='right')
@@ -1325,9 +1329,12 @@ class LpiPreviewApp:
         if self.player.is_playing:
             self.player.pause()
             self._cancel_playback_ticks()
-        scaled = apply_amplitude_db(self.wav.channels, self._amplitude_db())
+        if bool(self.var_amp_bypass.get()):
+            preview = self.wav.channels
+        else:
+            preview = apply_amplitude_db(self.wav.channels, self._amplitude_db())
         try:
-            self.player.load(scaled, self.wav.sample_rate)
+            self.player.load(preview, self.wav.sample_rate)
             self.player.seek(self._amp_origin_s)
             self.player.play()
         except Exception as exc:
@@ -1428,6 +1435,7 @@ class LpiPreviewApp:
         self._amp_origin_s = float(self.cursor_s)
         self.var_hf_cutoff.set(HF_CUTOFF_HZ_DEFAULT)
         self.var_hf_order.set(HF_ORDER_DEFAULT)
+        self.var_hf_bypass.set(False)
         self._sync_hf_label()
 
         dialog = tk.Toplevel(self.root)
@@ -1471,7 +1479,8 @@ class LpiPreviewApp:
 
         buttons = ttk.Frame(body)
         buttons.pack(fill='x', pady=(14, 0))
-        ttk.Button(buttons, text='Preview', command=self.preview_hf_eq).pack(side='left')
+        ttk.Checkbutton(buttons, text='Bypass', variable=self.var_hf_bypass).pack(side='left')
+        ttk.Button(buttons, text='Preview', command=self.preview_hf_eq).pack(side='left', padx=(8, 0))
         ttk.Button(buttons, text='Stop', command=self.stop_preview).pack(side='left', padx=(8, 0))
         ttk.Button(buttons, text='Apply', command=self.apply_hf_eq).pack(side='left', padx=(8, 0))
         ttk.Button(buttons, text='Cancel', command=self.cancel_hf_eq).pack(side='right')
@@ -1501,14 +1510,17 @@ class LpiPreviewApp:
         if self.player.is_playing:
             self.player.pause()
             self._cancel_playback_ticks()
-        filtered = apply_hf_lowpass(
-            self.wav.channels,
-            self.wav.sample_rate,
-            self._hf_cutoff_hz(),
-            order=self._hf_order(),
-        )
+        if bool(self.var_hf_bypass.get()):
+            preview = self.wav.channels
+        else:
+            preview = apply_hf_lowpass(
+                self.wav.channels,
+                self.wav.sample_rate,
+                self._hf_cutoff_hz(),
+                order=self._hf_order(),
+            )
         try:
-            self.player.load(filtered, self.wav.sample_rate)
+            self.player.load(preview, self.wav.sample_rate)
             self.player.seek(self._amp_origin_s)
             self.player.play()
         except Exception as exc:

@@ -517,6 +517,7 @@ class FolderGuiTests(unittest.TestCase):
         texts = self._widget_texts(dialog)
         self.assertIn('Preview', texts)
         self.assertIn('Stop', texts)
+        self.assertIn('Bypass', texts)
         self.assertIn('Apply', texts)
         self.assertIn('Cancel', texts)
         self.assertAlmostEqual(float(self.app.amplitude_scale.cget('from')), -4.0)
@@ -633,6 +634,49 @@ class FolderGuiTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), original)
             self.assertAlmostEqual(self.app.cursor_s, 0.08, places=2)
 
+    def test_amplitude_preview_bypass_plays_original(self):
+        clock = FakeClock()
+        output = SampleCaptureOutput()
+        self.app.player = Playhead(time_fn=clock, output=output)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            _write_tone_wav(folder / '1.wav', 8000, [(0.5, 120.0, 0.25)])
+            self.app.open_folder(str(folder))
+            _pump(self.root)
+
+        original = np.asarray(self.app.wav.channels, dtype=np.float32)
+        self.app.cursor_s = 0.1
+        self.app.open_amplitude_editor()
+        _pump(self.root)
+        self.app.var_amp_db.set(4.0)
+        self.app.var_amp_bypass.set(True)
+        self.app.preview_amplitude()
+        _pump(self.root)
+
+        np.testing.assert_allclose(output.samples, original, atol=1e-5)
+
+    def test_hf_eq_preview_bypass_plays_original(self):
+        clock = FakeClock()
+        output = SampleCaptureOutput()
+        self.app.player = Playhead(time_fn=clock, output=output)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            _write_tone_wav(folder / '1.wav', 44100, [(0.4, 18000.0, 0.4)])
+            self.app.open_folder(str(folder))
+            _pump(self.root)
+
+        original = np.asarray(self.app.wav.channels, dtype=np.float32)
+        self.app.cursor_s = 0.05
+        self.app.open_hf_eq_editor()
+        _pump(self.root)
+        self.app.var_hf_cutoff.set(12000.0)
+        self.app.var_hf_order.set(3)
+        self.app.var_hf_bypass.set(True)
+        self.app.preview_hf_eq()
+        _pump(self.root)
+
+        np.testing.assert_allclose(output.samples, original, atol=1e-5)
+
     def test_amplitude_dialog_stop_pauses_preview(self):
         clock = FakeClock()
         output = SampleCaptureOutput()
@@ -675,6 +719,7 @@ class FolderGuiTests(unittest.TestCase):
         texts = self._widget_texts(dialog)
         self.assertIn('Preview', texts)
         self.assertIn('Stop', texts)
+        self.assertIn('Bypass', texts)
         self.assertIn('Apply', texts)
         self.assertIn('Cancel', texts)
         self.assertIn('1st', texts)
