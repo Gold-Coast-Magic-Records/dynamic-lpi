@@ -18,12 +18,19 @@ if str(ROOT) not in sys.path:
 from engine import (
     AMPLITUDE_DB_MAX,
     AMPLITUDE_DB_MIN,
+    HF_CUTOFF_HZ_DEFAULT,
+    HF_CUTOFF_HZ_MAX,
+    HF_CUTOFF_HZ_MIN,
+    HF_ORDER_DEFAULT,
     PreviewConfig,
     PreviewResult,
     WavData,
     analyse,
     apply_amplitude_db,
+    apply_hf_lowpass,
     apply_idx_overlay,
+    clamp_hf_cutoff_hz,
+    clamp_hf_order,
     default_idx_path,
     downsample_minmax,
     idx_event_index_at,
@@ -59,7 +66,14 @@ TRACK_ACTIVE_BG = '#3a4556'
 
 _PAN_ZOOM_MODES = {'pan/zoom', 'zoom rect', 'pan', 'zoom'}
 _VALUE_FIELD_CLASSES = {'Entry', 'TEntry', 'Text', 'TCombobox', 'Spinbox', 'TSpinbox'}
-_BUTTON_SPACE_CLASSES = ('TButton', 'Button', 'TCheckbutton', 'Checkbutton')
+_BUTTON_SPACE_CLASSES = (
+    'TButton',
+    'Button',
+    'TCheckbutton',
+    'Checkbutton',
+    'TRadiobutton',
+    'Radiobutton',
+)
 
 
 def discard_artists(artists) -> list:
@@ -200,6 +214,8 @@ class LpiPreviewApp:
         self._view_xlim = None
         self.amplitude_dialog = None
         self.amplitude_scale = None
+        self.hf_eq_dialog = None
+        self.hf_eq_scale = None
         self._amp_origin_s = 0.0
         self.vu_hold = PeakHold()
         self.vu_levels = (0.0, 0.0)
@@ -239,6 +255,9 @@ class LpiPreviewApp:
         self.var_idx_origin = tk.StringVar(value='')
         self.var_amp_db = _float_var(0.0)
         self.var_amp_label = tk.StringVar(value='0.0 dB')
+        self.var_hf_cutoff = _float_var(HF_CUTOFF_HZ_DEFAULT)
+        self.var_hf_label = tk.StringVar(value='15.0 kHz')
+        self.var_hf_order = _int_var(HF_ORDER_DEFAULT)
 
     def _build_ui(self) -> None:
         self.root.title('Dynamic LPI Preview')
@@ -256,6 +275,7 @@ class LpiPreviewApp:
         style.configure('TLabel', background=BG, foreground=FG)
         style.configure('TButton', background=PANEL, foreground=FG, padding=6)
         style.configure('TCheckbutton', background=BG, foreground=FG)
+        style.configure('TRadiobutton', background=BG, foreground=FG)
         style.configure('TEntry', fieldbackground=PANEL, foreground=FG)
         style.configure('TLabelframe', background=BG, foreground=MUTED)
         style.configure('TLabelframe.Label', background=BG, foreground=MUTED)
@@ -284,6 +304,8 @@ class LpiPreviewApp:
         ttk.Label(toolbar, textvariable=self.var_idx_origin, foreground=ACCENT).pack(side='left', padx=(16, 0))
         self.amplitude_button = ttk.Button(toolbar, text='Amplitude', command=self.open_amplitude_editor)
         self.amplitude_button.pack(side='right')
+        self.hf_eq_button = ttk.Button(toolbar, text='HF EQ', command=self.open_hf_eq_editor)
+        self.hf_eq_button.pack(side='right', padx=(0, 8))
 
         stats = ttk.Frame(self.root, padding=(10, 0, 10, 2))
         stats.pack(fill='x')
@@ -712,6 +734,9 @@ class LpiPreviewApp:
         if self._amplitude_editor_open():
             self.preview_amplitude()
             return
+        if self._hf_eq_editor_open():
+            self.preview_hf_eq()
+            return
         if self.wav is None:
             messagebox.showinfo('No WAV', 'Open a WAV file first.')
             return
@@ -738,13 +763,17 @@ class LpiPreviewApp:
         if self.player.is_playing:
             self.player.pause()
         self._cancel_playback_ticks()
-        if self._amplitude_editor_open():
+        if self._audio_editor_open():
             self.cursor_s = self._amp_origin_s
             if self.player.samples is not None:
                 self.player.seek(self._amp_origin_s)
         else:
             self.cursor_s = self.player.position_s
         self._sync_playhead_visual()
+
+    def stop_preview(self) -> None:
+        """Stop dialog preview playback without closing the editor."""
+        self.stop_playback()
 
     def go_to_start(self) -> None:
         self._seek_to(0.0)
@@ -837,6 +866,13 @@ class LpiPreviewApp:
                 self.stop_playback()
             else:
                 self.preview_amplitude()
+            self._release_button_focus()
+            return 'break'
+        if self._hf_eq_editor_open():
+            if self.player.is_playing:
+                self.stop_playback()
+            else:
+                self.preview_hf_eq()
             self._release_button_focus()
             return 'break'
         if self.player.is_playing:
@@ -987,6 +1023,7 @@ class LpiPreviewApp:
     def _on_close(self) -> None:
         self._cancel_lpi_edit()
         self._close_amplitude_dialog()
+        self._close_hf_eq_dialog()
         self._cancel_playback_ticks()
         self._unbind_space_keys()
         try:
@@ -1184,15 +1221,24 @@ class LpiPreviewApp:
         if self.tracks:
             self._refresh_track_list()
 
-    def _amplitude_editor_open(self) -> bool:
-        dialog = self.amplitude_dialog
+    def _dialog_is_open(self, attr: str) -> bool:
+        dialog = getattr(self, attr)
         if dialog is None:
             return False
         try:
             return bool(dialog.winfo_exists())
         except tk.TclError:
-            self.amplitude_dialog = None
+            setattr(self, attr, None)
             return False
+
+    def _amplitude_editor_open(self) -> bool:
+        return self._dialog_is_open('amplitude_dialog')
+
+    def _hf_eq_editor_open(self) -> bool:
+        return self._dialog_is_open('hf_eq_dialog')
+
+    def _audio_editor_open(self) -> bool:
+        return self._amplitude_editor_open() or self._hf_eq_editor_open()
 
     def _amplitude_db(self) -> float:
         db = round(float(self.var_amp_db.get()), 1)
@@ -1205,6 +1251,8 @@ class LpiPreviewApp:
         if self.wav is None:
             messagebox.showinfo('No WAV', 'Open a WAV file first.')
             return
+        if self._hf_eq_editor_open():
+            self.cancel_hf_eq()
         if self._amplitude_editor_open():
             try:
                 self.amplitude_dialog.lift()
@@ -1248,6 +1296,7 @@ class LpiPreviewApp:
         buttons = ttk.Frame(body)
         buttons.pack(fill='x', pady=(14, 0))
         ttk.Button(buttons, text='Preview', command=self.preview_amplitude).pack(side='left')
+        ttk.Button(buttons, text='Stop', command=self.stop_preview).pack(side='left', padx=(8, 0))
         ttk.Button(buttons, text='Apply', command=self.apply_amplitude).pack(side='left', padx=(8, 0))
         ttk.Button(buttons, text='Cancel', command=self.cancel_amplitude).pack(side='right')
 
@@ -1341,6 +1390,195 @@ class LpiPreviewApp:
         dialog = self.amplitude_dialog
         self.amplitude_dialog = None
         self.amplitude_scale = None
+        if dialog is None:
+            return
+        try:
+            dialog.grab_release()
+        except Exception:
+            pass
+        try:
+            dialog.destroy()
+        except Exception:
+            pass
+
+    def _hf_cutoff_hz(self) -> float:
+        return clamp_hf_cutoff_hz(self.var_hf_cutoff.get())
+
+    def _hf_order(self) -> int:
+        return clamp_hf_order(self.var_hf_order.get())
+
+    def _sync_hf_label(self, _value=None) -> None:
+        self.var_hf_label.set(f'{self._hf_cutoff_hz() / 1000.0:.1f} kHz')
+
+    def open_hf_eq_editor(self) -> None:
+        if self.wav is None:
+            messagebox.showinfo('No WAV', 'Open a WAV file first.')
+            return
+        if self._amplitude_editor_open():
+            self.cancel_amplitude()
+        if self._hf_eq_editor_open():
+            try:
+                self.hf_eq_dialog.lift()
+                self.hf_eq_dialog.focus_set()
+            except tk.TclError:
+                pass
+            return
+        if self.player.is_playing:
+            self.stop_playback()
+        self._amp_origin_s = float(self.cursor_s)
+        self.var_hf_cutoff.set(HF_CUTOFF_HZ_DEFAULT)
+        self.var_hf_order.set(HF_ORDER_DEFAULT)
+        self._sync_hf_label()
+
+        dialog = tk.Toplevel(self.root)
+        dialog.title('HF EQ')
+        dialog.configure(bg=BG)
+        dialog.resizable(False, False)
+        try:
+            dialog.transient(self.root)
+        except tk.TclError:
+            pass
+        self.hf_eq_dialog = dialog
+
+        body = ttk.Frame(dialog, padding=(16, 12, 16, 12))
+        body.pack(fill='both', expand=True)
+        ttk.Label(body, text='Butterworth low-pass (HF shave)').pack(anchor='w')
+        scale_row = ttk.Frame(body)
+        scale_row.pack(fill='x', pady=(8, 4))
+        ttk.Label(scale_row, text='10 kHz', foreground=MUTED).pack(side='left')
+        self.hf_eq_scale = ttk.Scale(
+            scale_row,
+            from_=HF_CUTOFF_HZ_MIN,
+            to=HF_CUTOFF_HZ_MAX,
+            variable=self.var_hf_cutoff,
+            command=self._sync_hf_label,
+            length=240,
+        )
+        self.hf_eq_scale.pack(side='left', fill='x', expand=True, padx=8)
+        ttk.Label(scale_row, text='20 kHz', foreground=MUTED).pack(side='right')
+        ttk.Label(body, textvariable=self.var_hf_label, foreground=ACCENT).pack(anchor='center')
+
+        order_row = ttk.Frame(body)
+        order_row.pack(fill='x', pady=(10, 0))
+        ttk.Label(order_row, text='Order', foreground=MUTED).pack(side='left', padx=(0, 8))
+        for value, label in ((1, '1st'), (2, '2nd'), (3, '3rd')):
+            ttk.Radiobutton(
+                order_row,
+                text=label,
+                value=value,
+                variable=self.var_hf_order,
+            ).pack(side='left', padx=(0, 8))
+
+        buttons = ttk.Frame(body)
+        buttons.pack(fill='x', pady=(14, 0))
+        ttk.Button(buttons, text='Preview', command=self.preview_hf_eq).pack(side='left')
+        ttk.Button(buttons, text='Stop', command=self.stop_preview).pack(side='left', padx=(8, 0))
+        ttk.Button(buttons, text='Apply', command=self.apply_hf_eq).pack(side='left', padx=(8, 0))
+        ttk.Button(buttons, text='Cancel', command=self.cancel_hf_eq).pack(side='right')
+
+        dialog.protocol('WM_DELETE_WINDOW', self.cancel_hf_eq)
+        dialog.bind('<Escape>', lambda _e: self.cancel_hf_eq())
+        self._hook_button_space(dialog)
+        try:
+            if bool(self.root.winfo_viewable()):
+                dialog.grab_set()
+            else:
+                dialog.withdraw()
+        except tk.TclError:
+            pass
+        dialog.focus_set()
+
+    def preview_hf_eq(self) -> None:
+        if self.wav is None:
+            messagebox.showinfo('No WAV', 'Open a WAV file first.')
+            return
+        if not getattr(self.player.output, 'available', True):
+            messagebox.showerror(
+                'No audio output',
+                'Install PortAudio and the sounddevice package:\n  pip install sounddevice',
+            )
+            return
+        if self.player.is_playing:
+            self.player.pause()
+            self._cancel_playback_ticks()
+        filtered = apply_hf_lowpass(
+            self.wav.channels,
+            self.wav.sample_rate,
+            self._hf_cutoff_hz(),
+            order=self._hf_order(),
+        )
+        try:
+            self.player.load(filtered, self.wav.sample_rate)
+            self.player.seek(self._amp_origin_s)
+            self.player.play()
+        except Exception as exc:
+            messagebox.showerror('Playback error', str(exc))
+            return
+        self.cursor_s = self._amp_origin_s
+        self._sync_playhead_visual()
+        self._schedule_playback_ticks()
+
+    def apply_hf_eq(self) -> None:
+        if self.wav is None:
+            self._close_hf_eq_dialog()
+            return
+        cutoff = self._hf_cutoff_hz()
+        order = self._hf_order()
+        origin = self._amp_origin_s
+        nyquist = float(self.wav.sample_rate) / 2.0
+        changed = cutoff < nyquist
+        if self.player.is_playing:
+            self.player.pause()
+        self._cancel_playback_ticks()
+        try:
+            if changed:
+                filtered = apply_hf_lowpass(
+                    self.wav.channels,
+                    self.wav.sample_rate,
+                    cutoff,
+                    order=order,
+                )
+                write_wav(self.wav.path, self.wav, filtered)
+                self.wav = load_wav(self.wav.path)
+                ordinal = {1: '1st', 2: '2nd', 3: '3rd'}.get(order, str(order))
+                self.var_status.set(
+                    f'{Path(self.wav.path).name}  ·  HF EQ {cutoff / 1000.0:.1f} kHz  ·  {ordinal}'
+                )
+            self.player.load(self.wav.channels, self.wav.sample_rate)
+        except Exception as exc:
+            messagebox.showerror('HF EQ error', str(exc))
+            try:
+                self.player.load(self.wav.channels, self.wav.sample_rate)
+            except Exception:
+                pass
+            return
+        self._close_hf_eq_dialog()
+        self.cursor_s = origin
+        if self.player.samples is not None:
+            self.player.seek(origin)
+        if changed:
+            self.generate()
+        else:
+            self._sync_playhead_visual()
+
+    def cancel_hf_eq(self) -> None:
+        origin = self._amp_origin_s
+        if self.player.is_playing:
+            self.player.pause()
+        self._cancel_playback_ticks()
+        if self.wav is not None:
+            try:
+                self.player.load(self.wav.channels, self.wav.sample_rate)
+            except Exception:
+                pass
+        self._close_hf_eq_dialog()
+        if self.wav is not None:
+            self._seek_to(origin)
+
+    def _close_hf_eq_dialog(self) -> None:
+        dialog = self.hf_eq_dialog
+        self.hf_eq_dialog = None
+        self.hf_eq_scale = None
         if dialog is None:
             return
         try:
@@ -1705,7 +1943,7 @@ class LpiPreviewApp:
     def _on_plot_click(self, event) -> None:
         if event.inaxes is None or event.xdata is None:
             return
-        if self._amplitude_editor_open():
+        if self._audio_editor_open():
             return
         if toolbar_blocks_cursor(getattr(self.plot_toolbar, 'mode', None)):
             return

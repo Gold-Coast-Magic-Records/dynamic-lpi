@@ -18,10 +18,15 @@ if str(ROOT) not in sys.path:
 from engine import (
     AMPLITUDE_DB_MAX,
     AMPLITUDE_DB_MIN,
+    HF_CUTOFF_HZ_DEFAULT,
+    HF_CUTOFF_HZ_MAX,
+    HF_CUTOFF_HZ_MIN,
+    HF_ORDER_DEFAULT,
     PreviewConfig,
     analyse,
     apply_amplitude_db,
     apply_causal_tighten_lowpass,
+    apply_hf_lowpass,
     apply_idx_overlay,
     apply_lpi_hysteresis,
     apply_lpi_lowpass,
@@ -594,6 +599,83 @@ class AmplitudeTests(unittest.TestCase):
         channels = np.array([[0.2, 0.4], [-0.1, 0.1]], dtype=np.float32)
         mid = mid_from_channels(channels)
         np.testing.assert_allclose(mid, [0.3, 0.0], atol=1e-6)
+
+
+def _tone(sample_rate: int, duration_s: float, freq_hz: float, amplitude: float = 0.4) -> np.ndarray:
+    n = int(round(duration_s * sample_rate))
+    t = np.arange(n, dtype=np.float64) / sample_rate
+    return (amplitude * np.sin(2 * np.pi * freq_hz * t)).astype(np.float32)
+
+
+def _rms(samples: np.ndarray) -> float:
+    data = np.asarray(samples, dtype=np.float64)
+    return float(np.sqrt(np.mean(data * data)))
+
+
+class HfLowpassTests(unittest.TestCase):
+    def test_cutoff_and_order_defaults(self):
+        self.assertEqual(HF_CUTOFF_HZ_MIN, 10000.0)
+        self.assertEqual(HF_CUTOFF_HZ_MAX, 20000.0)
+        self.assertEqual(HF_CUTOFF_HZ_DEFAULT, 15000.0)
+        self.assertEqual(HF_ORDER_DEFAULT, 2)
+
+    def test_apply_hf_lowpass_is_noop_when_cutoff_at_or_above_nyquist(self):
+        tone = _tone(8000, 0.2, 440.0).reshape(-1, 1)
+        out = apply_hf_lowpass(tone, 8000, 15000.0, order=2)
+        np.testing.assert_allclose(out, tone, atol=1e-7)
+        self.assertEqual(out.dtype, np.float32)
+
+    def test_apply_hf_lowpass_attenuates_above_cutoff_more_than_below(self):
+        sample_rate = 44100
+        low = _tone(sample_rate, 0.4, 1000.0)
+        high = _tone(sample_rate, 0.4, 18000.0)
+        mixed = (low + high).reshape(-1, 1)
+        out = apply_hf_lowpass(mixed, sample_rate, 15000.0, order=2)
+        low_out = apply_hf_lowpass(low.reshape(-1, 1), sample_rate, 15000.0, order=2)
+        high_out = apply_hf_lowpass(high.reshape(-1, 1), sample_rate, 15000.0, order=2)
+        self.assertGreater(_rms(low_out) / _rms(low), 0.9)
+        self.assertLess(_rms(high_out) / _rms(high), 0.5)
+        self.assertEqual(out.dtype, np.float32)
+
+    def test_higher_order_cuts_highs_more(self):
+        sample_rate = 44100
+        high = _tone(sample_rate, 0.4, 18000.0).reshape(-1, 1)
+        first = apply_hf_lowpass(high, sample_rate, 15000.0, order=1)
+        second = apply_hf_lowpass(high, sample_rate, 15000.0, order=2)
+        third = apply_hf_lowpass(high, sample_rate, 15000.0, order=3)
+        self.assertGreater(_rms(first), _rms(second))
+        self.assertGreater(_rms(second), _rms(third))
+
+    def test_apply_hf_lowpass_promotes_integer_pcm_and_filters_each_channel(self):
+        sample_rate = 44100
+        left = _tone(sample_rate, 0.2, 18000.0, 0.5)
+        right = _tone(sample_rate, 0.2, 1000.0, 0.5)
+        peak = float(np.iinfo(np.int16).max)
+        pcm = np.stack([
+            np.round(left * peak).astype(np.int16),
+            np.round(right * peak).astype(np.int16),
+        ], axis=1)
+        out = apply_hf_lowpass(pcm, sample_rate, 15000.0, order=2)
+        self.assertEqual(out.shape, pcm.shape)
+        self.assertEqual(out.dtype, np.float32)
+        self.assertLess(_rms(out[:, 0]), _rms(out[:, 1]) * 0.7)
+
+    def test_write_wav_persists_hf_lowpass_as_int16(self):
+        sample_rate = 44100
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / '1.wav'
+            _write_tone_wav(path, sample_rate, [(0.2, 18000.0, 0.4)])
+            wav = load_wav(path)
+            filtered = apply_hf_lowpass(wav.channels, sample_rate, 15000.0, order=2)
+            write_wav(path, wav, filtered)
+            sample_rate_out, data = wavfile.read(path)
+            self.assertEqual(sample_rate_out, sample_rate)
+            self.assertEqual(data.dtype, np.int16)
+            reloaded = load_wav(path)
+            self.assertLess(
+                _rms(reloaded.channels),
+                _rms(wav.channels) * 0.7,
+            )
 
 
 if __name__ == '__main__':

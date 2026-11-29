@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from engine import apply_amplitude_db, write_idx
+from engine import apply_amplitude_db, apply_hf_lowpass, load_wav, write_idx
 from gui import TRACK_ACTIVE_BG, LpiPreviewApp
 from player import NullAudioOutput, Playhead
 from test_engine import _write_tone_wav
@@ -39,6 +39,10 @@ class FolderGuiTests(unittest.TestCase):
     def tearDown(self):
         try:
             self.app.cancel_amplitude()
+        except Exception:
+            pass
+        try:
+            self.app.cancel_hf_eq()
         except Exception:
             pass
         try:
@@ -512,6 +516,7 @@ class FolderGuiTests(unittest.TestCase):
         self.assertEqual(str(dialog.title()), 'Edit Amplitude')
         texts = self._widget_texts(dialog)
         self.assertIn('Preview', texts)
+        self.assertIn('Stop', texts)
         self.assertIn('Apply', texts)
         self.assertIn('Cancel', texts)
         self.assertAlmostEqual(float(self.app.amplitude_scale.cget('from')), -4.0)
@@ -627,6 +632,150 @@ class FolderGuiTests(unittest.TestCase):
             self.assertIsNone(self.app.amplitude_dialog)
             self.assertEqual(path.read_bytes(), original)
             self.assertAlmostEqual(self.app.cursor_s, 0.08, places=2)
+
+    def test_amplitude_dialog_stop_pauses_preview(self):
+        clock = FakeClock()
+        output = SampleCaptureOutput()
+        self.app.player = Playhead(time_fn=clock, output=output)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            _write_tone_wav(folder / '1.wav', 8000, [(0.8, 120.0, 0.2)])
+            self.app.open_folder(str(folder))
+            _pump(self.root)
+        self.app.cursor_s = 0.1
+        self.app.open_amplitude_editor()
+        _pump(self.root)
+        self.app.preview_amplitude()
+        self.assertTrue(self.app.player.is_playing)
+        self.app.stop_preview()
+        self.assertFalse(self.app.player.is_playing)
+        self.assertIsNotNone(self.app.amplitude_dialog)
+        self.assertAlmostEqual(self.app.cursor_s, 0.1, places=2)
+
+    def test_hf_eq_button_is_on_toolbar(self):
+        self.assertTrue(hasattr(self.app, 'hf_eq_button'))
+        self.assertEqual(str(self.app.hf_eq_button.cget('text')), 'HF EQ')
+        self.assertIs(self.app.hf_eq_button.master, self.app.toolbar)
+        self.assertIs(self.app.hf_eq_button.master, self.app.amplitude_button.master)
+
+    def test_open_hf_eq_editor_shows_modal_controls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            _write_tone_wav(folder / '1.wav', 44100, [(0.3, 1000.0, 0.2)])
+            self.app.open_folder(str(folder))
+            _pump(self.root)
+
+        self.app.cursor_s = 0.05
+        self.app.open_hf_eq_editor()
+        _pump(self.root)
+
+        dialog = self.app.hf_eq_dialog
+        self.assertIsNotNone(dialog)
+        self.assertEqual(str(dialog.title()), 'HF EQ')
+        texts = self._widget_texts(dialog)
+        self.assertIn('Preview', texts)
+        self.assertIn('Stop', texts)
+        self.assertIn('Apply', texts)
+        self.assertIn('Cancel', texts)
+        self.assertIn('1st', texts)
+        self.assertIn('2nd', texts)
+        self.assertIn('3rd', texts)
+        self.assertAlmostEqual(float(self.app.hf_eq_scale.cget('from')), 10000.0)
+        self.assertAlmostEqual(float(self.app.hf_eq_scale.cget('to')), 20000.0)
+        self.assertAlmostEqual(float(self.app.var_hf_cutoff.get()), 15000.0)
+        self.assertEqual(int(self.app.var_hf_order.get()), 2)
+        self.assertAlmostEqual(self.app._amp_origin_s, 0.05, places=3)
+
+    def test_hf_eq_preview_plays_filtered_audio_from_cursor(self):
+        clock = FakeClock()
+        output = SampleCaptureOutput()
+        self.app.player = Playhead(time_fn=clock, output=output)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            _write_tone_wav(folder / '1.wav', 44100, [(0.4, 18000.0, 0.4)])
+            self.app.open_folder(str(folder))
+            _pump(self.root)
+
+        original = np.asarray(self.app.wav.channels)
+        self.app.cursor_s = 0.08
+        self.app.open_hf_eq_editor()
+        _pump(self.root)
+        self.app.var_hf_cutoff.set(15000.0)
+        self.app.var_hf_order.set(2)
+        self.app.preview_hf_eq()
+        _pump(self.root)
+
+        self.assertTrue(self.app.player.is_playing)
+        self.assertEqual(output.start_frame, int(round(0.08 * 44100)))
+        expected = apply_hf_lowpass(original, 44100, 15000.0, order=2)
+        np.testing.assert_allclose(output.samples, expected, atol=1e-5)
+        np.testing.assert_allclose(self.app.wav.channels, original, atol=1e-6)
+
+    def test_hf_eq_dialog_stop_pauses_preview(self):
+        clock = FakeClock()
+        output = SampleCaptureOutput()
+        self.app.player = Playhead(time_fn=clock, output=output)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            _write_tone_wav(folder / '1.wav', 44100, [(0.5, 1000.0, 0.2)])
+            self.app.open_folder(str(folder))
+            _pump(self.root)
+        self.app.cursor_s = 0.04
+        self.app.open_hf_eq_editor()
+        _pump(self.root)
+        self.app.preview_hf_eq()
+        self.assertTrue(self.app.player.is_playing)
+        self.app.stop_preview()
+        self.assertFalse(self.app.player.is_playing)
+        self.assertIsNotNone(self.app.hf_eq_dialog)
+
+    def test_hf_eq_apply_rewrites_wav_and_keeps_cursor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            path = folder / '1.wav'
+            _write_tone_wav(path, 44100, [(0.3, 18000.0, 0.4)])
+            before = load_wav(path)
+            self.app.open_folder(str(folder))
+            _pump(self.root)
+            origin = 0.07
+            self.app.cursor_s = origin
+            self.app.open_hf_eq_editor()
+            _pump(self.root)
+            self.app.var_hf_cutoff.set(15000.0)
+            self.app.var_hf_order.set(2)
+            self.app.apply_hf_eq()
+            _pump(self.root, rounds=20)
+
+            self.assertIsNone(self.app.hf_eq_dialog)
+            self.assertAlmostEqual(self.app.cursor_s, origin, places=2)
+            after = load_wav(path)
+            self.assertEqual(after.dtype_name, 'int16')
+            expected = apply_hf_lowpass(before.channels, 44100, 15000.0, order=2)
+            self.assertLess(float(np.max(np.abs(after.channels))), float(np.max(np.abs(before.channels))) * 0.85)
+            self.assertLess(
+                float(np.max(np.abs(after.channels - expected))),
+                0.02,
+            )
+
+    def test_hf_eq_cancel_does_not_rewrite_wav(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            path = folder / '1.wav'
+            _write_tone_wav(path, 44100, [(0.3, 18000.0, 0.4)])
+            original = path.read_bytes()
+            self.app.open_folder(str(folder))
+            _pump(self.root)
+            self.app.cursor_s = 0.06
+            self.app.open_hf_eq_editor()
+            _pump(self.root)
+            self.app.var_hf_cutoff.set(12000.0)
+            self.app.preview_hf_eq()
+            self.app.cancel_hf_eq()
+            _pump(self.root)
+
+            self.assertIsNone(self.app.hf_eq_dialog)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertAlmostEqual(self.app.cursor_s, 0.06, places=2)
 
 
 class SampleCaptureOutput(RecordingOutput):

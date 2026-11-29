@@ -35,6 +35,12 @@ _PREVIEW_DEFAULTS = load_preview_config_defaults()
 _NUMBERED_WAV = re.compile(r'^(\d+)\.wav$', re.IGNORECASE)
 AMPLITUDE_DB_MIN = -4.0
 AMPLITUDE_DB_MAX = 4.0
+HF_CUTOFF_HZ_MIN = 10000.0
+HF_CUTOFF_HZ_MAX = 20000.0
+HF_CUTOFF_HZ_DEFAULT = 15000.0
+HF_ORDER_MIN = 1
+HF_ORDER_MAX = 3
+HF_ORDER_DEFAULT = 2
 
 
 @dataclass(frozen=True)
@@ -147,6 +153,38 @@ def apply_amplitude_db(channels: np.ndarray, db: float) -> np.ndarray:
     data = _to_float32(data)
     gain = np.float32(gain_from_db(db))
     return (data * gain).astype(np.float32, copy=False)
+
+
+def clamp_hf_cutoff_hz(cutoff_hz: float) -> float:
+    return float(min(max(float(cutoff_hz), HF_CUTOFF_HZ_MIN), HF_CUTOFF_HZ_MAX))
+
+
+def clamp_hf_order(order: int) -> int:
+    return int(min(max(int(order), HF_ORDER_MIN), HF_ORDER_MAX))
+
+
+def apply_hf_lowpass(
+    channels: np.ndarray,
+    sample_rate: int,
+    cutoff_hz: float,
+    order: int = HF_ORDER_DEFAULT,
+) -> np.ndarray:
+    """Zero-phase Butterworth low-pass on each channel (HF shave for cutting)."""
+    data = np.asarray(channels)
+    if data.ndim == 1:
+        data = data.reshape(-1, 1)
+    data = _to_float32(data)
+    order = clamp_hf_order(order)
+    nyquist = float(sample_rate) / 2.0
+    cutoff = float(cutoff_hz)
+    if cutoff <= 0 or cutoff >= nyquist or data.size == 0:
+        return data
+    sos = butter(order, cutoff / nyquist, btype='low', output='sos')
+    try:
+        filtered = sosfiltfilt(sos, data, axis=0)
+    except ValueError:
+        return data
+    return np.asarray(filtered, dtype=np.float32)
 
 
 def lowpass_mid(mid: np.ndarray, sample_rate: int, lpf_hz: float) -> np.ndarray:
