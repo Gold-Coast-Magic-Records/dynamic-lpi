@@ -193,7 +193,9 @@ class LpiPreviewApp:
         self._playback_after = None
         self._playback_n = 0
         self._cursor_lines = []
+        self._lpi_plot_artists = []
         self._plot_bg = None
+        self._apply_idx_tree_op = None
         self._saved_button_space_binds = {}
         self._view_xlim = None
         self.amplitude_dialog = None
@@ -664,6 +666,17 @@ class LpiPreviewApp:
             ax.grid(True, color='#2c3036', linewidth=0.6)
         self.ax_lpi.set_xlabel('time (s)', color=MUTED, fontsize=8)
         self.ax_wave.set_ylim(-1.05, 1.05)
+
+    def _style_lpi_axis(self) -> None:
+        ax = self.ax_lpi
+        ax.set_facecolor('#14161a')
+        ax.tick_params(colors=MUTED, labelsize=8)
+        for spine in ax.spines.values():
+            spine.set_color('#3a3d44')
+        ax.set_ylabel('G2 L', color=MUTED, fontsize=8)
+        ax.set_title('LPI  (higher = tighter)', color=FG, loc='left', fontsize=9, pad=2)
+        ax.set_xlabel('time (s)', color=MUTED, fontsize=8)
+        ax.grid(True, color='#2c3036', linewidth=0.6)
 
     def current_config(self) -> PreviewConfig:
         return PreviewConfig(
@@ -1353,20 +1366,23 @@ class LpiPreviewApp:
         finally:
             self._sync_idx_tree_highlight()
 
-    def _apply_idx_events(self, events) -> None:
+    def _apply_idx_events(self, events, *, tree_op=None) -> None:
         if self.result is None:
             return
         self._apply_idx_events_payload = list(events)
+        self._apply_idx_tree_op = tree_op
         self._enter_busy('Updating LPI…')
         self.root.after(1, self._apply_idx_events_worker)
 
     def _apply_idx_events_worker(self) -> None:
         events = self._apply_idx_events_payload
+        tree_op = self._apply_idx_tree_op
+        self._apply_idx_tree_op = None
         try:
             apply_idx_overlay(self.result, events)
             self._set_idx_origin('edited')
-            self._redraw()
-            self._fill_tree()
+            self._redraw_lpi_panel()
+            self._patch_idx_tree(events, tree_op)
             self._update_cursor_label()
             if self.wav is not None:
                 self.var_status.set(
@@ -1375,6 +1391,33 @@ class LpiPreviewApp:
         finally:
             self._leave_busy()
 
+    def _patch_idx_tree(self, events, tree_op) -> None:
+        if tree_op is not None and self._try_patch_idx_tree(events, tree_op):
+            return
+        self._fill_tree()
+
+    def _try_patch_idx_tree(self, events, tree_op) -> bool:
+        op = tree_op[0] if tree_op else None
+        if op == 'delete':
+            index = int(tree_op[1])
+            children = self.tree.get_children()
+            if index < 0 or index >= len(children) or len(children) != len(events) + 1:
+                return False
+            self.tree.delete(children[index])
+            self.var_idx_events.set(f'{len(events)} .idx events')
+            self._sync_idx_tree_highlight()
+            return True
+        if op == 'update':
+            index = int(tree_op[1])
+            children = self.tree.get_children()
+            if index < 0 or index >= len(children) or len(children) != len(events):
+                return False
+            time_s, lpi = events[index]
+            self.tree.item(children[index], values=(f'{time_s:.3f}', lpi, '×'))
+            self._sync_idx_tree_highlight()
+            return True
+        return False
+
     def _tree_row_index(self, item_id: str) -> int:
         return list(self.tree.get_children()).index(item_id)
 
@@ -1382,7 +1425,7 @@ class LpiPreviewApp:
         if self.result is None:
             return
         events = set_idx_event_lpi(self.result.idx_events, index, lpi)
-        self._apply_idx_events(events)
+        self._apply_idx_events(events, tree_op=('update', index))
 
     def delete_idx_at_index(self, index: int) -> None:
         if self.result is None:
@@ -1392,7 +1435,7 @@ class LpiPreviewApp:
         except ValueError as exc:
             messagebox.showinfo('Cannot delete', str(exc))
             return
-        self._apply_idx_events(events)
+        self._apply_idx_events(events, tree_op=('delete', index))
 
     def _cancel_lpi_edit(self) -> None:
         entry = self._lpi_edit_entry
@@ -1505,9 +1548,76 @@ class LpiPreviewApp:
             except Exception:
                 pass
 
+    def _drop_axis_cursor_artists(self, ax) -> None:
+        keep_artists = []
+        keep_lines = []
+        for artist in self.cursor_artists:
+            if getattr(artist, 'axes', None) is ax:
+                try:
+                    artist.remove()
+                except Exception:
+                    pass
+            else:
+                keep_artists.append(artist)
+        for line in self._cursor_lines:
+            if getattr(line, 'axes', None) is ax:
+                try:
+                    line.remove()
+                except Exception:
+                    pass
+            else:
+                keep_lines.append(line)
+        self.cursor_artists = keep_artists
+        self._cursor_lines = keep_lines
+
+    def _append_playhead_markers(self, ax) -> None:
+        if self.wav is None:
+            return
+        duration = self.wav.mid.shape[0] / self.wav.sample_rate
+        t = min(max(self.cursor_s, 0.0), duration)
+        lookahead_end = t
+        if self.result is not None:
+            lookahead_end = min(duration, t + self.result.revolution_s * self.result.config.lookahead_revs)
+        if lookahead_end > t:
+            span = ax.axvspan(t, lookahead_end, color='#e07a5f', alpha=0.08, linewidth=0, zorder=20)
+            self.cursor_artists.append(span)
+        line = ax.axvline(t, color='#f4f1de', linewidth=0.9, alpha=0.9, zorder=21)
+        self.cursor_artists.append(line)
+        self._cursor_lines.append(line)
+
+    def _redraw_lpi_panel(self) -> None:
+        """Refresh only the LPI axis after .idx edits (waveform/envelope unchanged)."""
+        if self.wav is None or self.result is None:
+            self._redraw()
+            return
+        self._lpi_plot_artists = discard_artists(self._lpi_plot_artists)
+        self._drop_axis_cursor_artists(self.ax_lpi)
+        self.ax_lpi.clear()
+        self._style_lpi_axis()
+        t = self.result.envelope_times
+        step_t, step_l = self._step_series(self.result.idx_events, self.result.duration_s)
+        dense, = self.ax_lpi.plot(t, self.result.lpi_dense, color='#3d6b45', linewidth=1.0, alpha=0.7)
+        step = self.ax_lpi.step(step_t, step_l, where='post', color='#81c784', linewidth=1.8)
+        artists = [dense, step]
+        if hasattr(step, 'lines'):
+            artists.extend(step.lines)
+        self._lpi_plot_artists = artists
+        lo = min(self.result.config.lpi_open, self.result.config.lpi_tight)
+        hi = max(self.result.config.lpi_open, self.result.config.lpi_tight)
+        pad = max(32, (hi - lo) * 0.06)
+        self.ax_lpi.set_ylim(lo - pad, hi + pad)
+        rev = self.result.revolution_s
+        if rev > 0 and self.result.duration_s / rev <= 400:
+            self.ax_lpi.xaxis.set_minor_locator(MultipleLocator(rev))
+            self.ax_lpi.tick_params(axis='x', which='minor', color='#3a3d44')
+        self._append_playhead_markers(self.ax_lpi)
+        self._plot_bg = None
+        self._refresh_canvas(reset_toolbar=True)
+
     def _redraw(self) -> None:
         self.cursor_artists = discard_artists(self.cursor_artists)
         self._cursor_lines = []
+        self._lpi_plot_artists = discard_artists(self._lpi_plot_artists)
         self._plot_bg = None
         for ax in (self.ax_wave, self.ax_env, self.ax_lpi):
             ax.clear()
@@ -1565,18 +1675,8 @@ class LpiPreviewApp:
         self._clear_cursor()
         if self.wav is None:
             return
-        duration = self.wav.mid.shape[0] / self.wav.sample_rate
-        t = min(max(self.cursor_s, 0.0), duration)
-        lookahead_end = t
-        if self.result is not None:
-            lookahead_end = min(duration, t + self.result.revolution_s * self.result.config.lookahead_revs)
         for ax in (self.ax_wave, self.ax_env, self.ax_lpi):
-            if lookahead_end > t:
-                span = ax.axvspan(t, lookahead_end, color='#e07a5f', alpha=0.08, linewidth=0, zorder=20)
-                self.cursor_artists.append(span)
-            line = ax.axvline(t, color='#f4f1de', linewidth=0.9, alpha=0.9, zorder=21)
-            self.cursor_artists.append(line)
-            self._cursor_lines.append(line)
+            self._append_playhead_markers(ax)
 
     def _blit_playhead(self) -> None:
         if self.wav is None:
